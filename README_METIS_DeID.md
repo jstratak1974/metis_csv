@@ -155,9 +155,5 @@ python -m unittest discover -s tests -v
 ```
 
 The 17 tests use artificial records and render all 29 chart types with the Agg backend. They check known summary statistics, correlations with ties / missing pairs, filter behavior, vector treatment, Bland–Altman bias / limits, point sampling, organ-field selection, privacy exclusions, CSV formula protection, XLSX XML structure, multi-page PDF generation and preservation of De-ID behavior. Validation environment: Python 3.12.16, NumPy 2.3.5, Matplotlib 3.10.8.
+Desktop GUI / Windows executable operation should be checked on the target workstation; the development environment does not provide an accessible display server.
 
-The repository's 100-row sample workbook was also used for a local compatibility check of field recognition and chart rendering. It is not bundled as example input in this update. Desktop GUI / Windows executable operation should be checked on the target workstation; the development environment does not provide an accessible display server.
-
-## Files to add / replace in GitHub
-
-Replace `metis_csv_explorer_deid.py`, `build_windows_deid.bat`, `README_METIS_DeID.md`, and the repository `README.md`. Add `metis_analytics.py`, `metis_graphs.py`, `requirements_deid.txt`, the install / run batch files, `.gitignore`, `CHANGELOG.md`, `tests/` and `examples/`. The original `metis_csv_explorer.py` is unchanged.
