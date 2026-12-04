@@ -44,3 +44,14 @@ py metis_csv_explorer.py
 - Readable labels and inferred column categories do **not** establish units or scientific validity. Verify WED, effective size, NPS, MTF, organ-dose and RDSR field units with the exporter documentation.
 - The optional **Hide sensitive columns** toggle applies to the current-view export, **not** the Export all datasets function. Treat all exported workbooks as potentially sensitive.
 - `CTSERIESTAGS` may contain lengthy multi-value entries; a table cell shows a preview, while double-click shows the complete value.
+
+## De-ID + Graphs edition (2.0)
+
+For pseudonymized exports plus **29 chart types**, run `metis_csv_explorer_deid.py`. The graph workspace provides automatic dose / size / image-quality dashboards, grouped comparisons, correlations, organ-dose plots, completeness charts, vector profiles and descriptive Bland–Altman plots. Figures, plot data and statistical summaries can be exported locally.
+
+```powershell
+py -m pip install -r requirements_deid.txt
+py metis_csv_explorer_deid.py
+```
+
+Keep `metis_analytics.py` and `metis_graphs.py` next to the main script. Graphs require NumPy and Matplotlib; the original viewer remains a standard-library app. Full setup, chart definitions, interpretation, privacy rules and Windows build steps are in [README_METIS_DeID.md](README_METIS_DeID.md).

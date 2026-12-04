@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""METIS CT CSV Explorer — tkinter GUI, Python standard library only.
+"""METIS CT CSV Explorer — Tkinter GUI with optional scientific charts.
 
 Reads existing METIS exporter CSVs locally. Does not transmit data.
+Viewer and De-ID exports use the standard library. Graphs need NumPy/Matplotlib.
 """
 from __future__ import annotations
 import csv
@@ -417,7 +418,7 @@ import secrets
 import uuid
 import json
 
-DEID_VERSION = '1.0'
+DEID_VERSION = '1.0'  # Privacy policy unchanged; graph workspace is app version 2.0.
 
 # Only the scientific fields explicitly permitted here are exported.
 # All unknown columns are excluded by default (fail closed).
@@ -597,13 +598,27 @@ def audit_rows(raw_headers,output_headers,output_rows):
 class PrivateExplorer(Explorer):
  def __init__(self):
   super().__init__()
-  self.title('METIS CT Data Explorer | De-identification edition')
+  self.title('METIS CT Data Explorer | De-ID + Graphs 2.0')
 
  def make_ui(self):
   super().make_ui()
-  top=self.winfo_children()[0]
+  top=ttk.Frame(self,padding=(10,0,10,5))
+  top.pack(fill='x',after=self.winfo_children()[0])
+  ttk.Label(top,text='De-identification & analytics',font=('DejaVu Sans',10,'bold')).pack(side='left')
   ttk.Button(top,text='De-ID Excel',command=self.export_deid_excel).pack(side='right',padx=4)
   ttk.Button(top,text='De-ID CSVs',command=self.export_deid_csvs).pack(side='right',padx=4)
+  self.graph_panel=None
+  try:
+   from metis_graphs import GraphPanel
+   self.graph_panel=GraphPanel(self.notebook,self,field_policy,safe_numeric,
+                              sanitize_text,age_value,label,write_xlsx)
+   self.notebook.add(self.graph_panel,text='  Graphs & statistics  ')
+   ttk.Button(top,text='Graphs & statistics',command=lambda:self.notebook.select(self.graph_panel)).pack(side='right',padx=4)
+  except ImportError as e:
+   graph_help=ttk.Frame(self.notebook,padding=20)
+   self.notebook.add(graph_help,text='  Graphs setup  ')
+   ttk.Label(graph_help,text='Install graph support with:\n\npython -m pip install -r requirements_deid.txt\n\nKeep metis_graphs.py and metis_analytics.py beside this script.\n\nThe table viewer and De-ID exports remain available.',justify='left').pack(anchor='nw')
+   self.graph_import_error=str(e)
   note=ttk.Frame(self.table_tab,padding=(8,2));note.pack(fill='x',before=self.table_tab.winfo_children()[1])
   ttk.Label(note,text='De-ID exports use an allowlist; original exports remain IDENTIFIABLE. Review all files before external transfer.',foreground='#994c00').pack(anchor='w')
   guide=ttk.Frame(self.notebook,padding=20)
@@ -625,6 +640,16 @@ class PrivateExplorer(Explorer):
    'A second export session deliberately generates different identifiers.'
   )
   ttk.Label(guide,text=instructions,justify='left',font=('DejaVu Sans',10)).pack(anchor='nw')
+
+ def select_source(self,event=None):
+  super().select_source(event)
+  if getattr(self,'graph_panel',None) is not None:
+   self.graph_panel.sync_dataset()
+
+ def filter_rows(self):
+  super().filter_rows()
+  if getattr(self,'graph_panel',None) is not None:
+   self.graph_panel.invalidate()
 
  def chosen_sets(self):
   if not self.datasets:return []
