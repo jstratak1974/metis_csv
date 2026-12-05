@@ -418,7 +418,7 @@ import secrets
 import uuid
 import json
 
-DEID_VERSION = '1.0'  # Privacy policy unchanged; graph workspace is app version 2.0.
+DEID_VERSION = '1.0'  # Identifier policy retained; known numeric fields extended.
 
 # Only the scientific fields explicitly permitted here are exported.
 # All unknown columns are excluded by default (fail closed).
@@ -481,6 +481,9 @@ SAFE_NUMERIC_FIELDS = {
  'Images_Number_in_this_Series', 'SERIES_NumberOfImages',
  'Image_NI','DICOM_NI','IQ_NPSfav','IQ_NPSfpeak','IQ_NPSf10',
  'Image_SeriesNumber','Image_AcquisitionNumber','Image_SeriesInstanceNumber',
+ # Numeric scientific outputs in the native METIS CTIQ/CTSERIESTAGS CSVs.
+ 'WaterEquivalentDiameterProfile', 'Image_Slice_Locations',
+ 'Patient_Size', 'Patient_Weight', 'mas_list', 'ctdi_list', 'slicelocation_list',
 }
 NUMERIC_PREFIXES = ('ORGAN_DOSE_', 'IQ_', 'SIZE_', 'RDSR_', 'DICOM_',
                     'CT Acquisition Parameters_', 'CT Dose_')
@@ -517,7 +520,7 @@ def safe_numeric(v):
  n=num(t)
  if n is not None: return t
  # Only allow common numeric vectors; no arbitrary strings or structured blobs.
- if len(t)>3000: return ''
+ if len(t)>200000: return ''
  if re.fullmatch(r'[\[\]\(\),;\s+\-\.Ee0-9]+',t) and re.search(r'\d',t): return t
  return ''
 
@@ -598,7 +601,7 @@ def audit_rows(raw_headers,output_headers,output_rows):
 class PrivateExplorer(Explorer):
  def __init__(self):
   super().__init__()
-  self.title('METIS CT Data Explorer | De-ID + Graphs 2.0')
+  self.title('METIS CT Data Explorer | De-ID + Graphs 2.0.1')
 
  def make_ui(self):
   super().make_ui()

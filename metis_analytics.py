@@ -9,17 +9,22 @@ from __future__ import annotations
 import math
 import re
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field as dataclass_field, replace
 
 import numpy as np
 from matplotlib.figure import Figure
 
-VERSION = "2.0"
+VERSION = "2.2"
 COLORS = ("#157f91", "#e09938", "#536cb3", "#b65f74", "#6e995c", "#9266a8")
 MISSING = {"", "n/a", "na", "null", "none", "nan", "not available", "unknown"}
-SUMMARY_HEADERS = ["Field", "N rows", "N valid", "Missing / invalid", "Unique",
+SUMMARY_HEADERS = ["Field", "N rows", "N valid", "Unavailable / excluded", "Unique",
                    "Mean", "SD (sample)", "Min", "P05", "Q1", "Median", "Q3",
-                   "P95", "Max", "IQR", "CV (%)", "Tukey outliers"]
+                   "P95", "Max", "IQR", "CV (%)", "Tukey outliers (1.5 IQR)"]
+STATISTICS_HEADERS = SUMMARY_HEADERS + ["Missing / invalid before", "Outliers detected",
+                    "Outliers excluded", "IQR lower fence", "IQR upper fence"]
+QUALITY_HEADERS = ["Field", "Input rows", "Missing / invalid before", "Finite before",
+                   "Outliers detected", "Outliers excluded", "Finite after",
+                   "IQR lower fence", "IQR upper fence"]
 PLOTS = [
     "Overview dashboard", "Dose & patient size", "Image quality dashboard",
     "Acquisition dashboard", "Population dashboard", "Organ-dose summary",
@@ -31,6 +36,12 @@ PLOTS = [
     "Quantile summary", "Outlier overview", "Organ-dose heatmap",
     "Vector profiles", "Bland-Altman agreement",
 ]
+XY_STYLES = ["Scatter + regression", "Scatter", "Lines (sorted X)",
+             "Hexbin density", "2D histogram"]
+XY_LAYOUTS = ["Separate panels", "Overlay (shared Y axis)"]
+XY_SUMMARY_HEADERS = ["X field", "Y field", "Paired N", "Correlation method", "r",
+                      "OLS slope", "OLS intercept", "X missing / invalid",
+                      "Y missing / invalid", "Pairs removed by IQR", "Missing group rows"]
 
 
 def finite_number(value):
@@ -45,7 +56,7 @@ def finite_number(value):
 def numeric_vector(value):
     """Parse bounded, flat numeric lists without eval or silently dropping tokens."""
     text = str(value).strip()
-    if not text or len(text) > 3000:
+    if not text or len(text) > 200000:
         return None
     if text.startswith("[") and text.endswith("]"):
         text = text[1:-1].strip()
@@ -54,7 +65,7 @@ def numeric_vector(value):
     if not re.fullmatch(r"[+\-\d.eE,;\s]+", text or "!"):
         return None
     parts = [p for p in re.split(r"[,;\s]+", text) if p]
-    if len(parts) < 2 or len(parts) > 1000:
+    if len(parts) < 2 or len(parts) > 20000:
         return None
     values = np.asarray([finite_number(p) for p in parts], dtype=float)
     return values if np.isfinite(values).all() else None
@@ -152,6 +163,22 @@ def export_value(value):
     return value
 
 
+def tukey_flags(values, factor=1.5):
+    """One-pass IQR flags, based on finite values only; require at least four."""
+    factor = float(factor)
+    if not math.isfinite(factor) or not 0 < factor <= 10:
+        raise ValueError("IQR multiplier must be greater than 0 and at most 10.")
+    a = np.asarray(values, dtype=float)
+    valid = np.isfinite(a)
+    flags = np.zeros(a.shape, dtype=bool)
+    if int(valid.sum()) < 4:
+        return flags, math.nan, math.nan
+    q1, q3 = np.percentile(a[valid], [25, 75])
+    low, high = float(q1 - factor * (q3 - q1)), float(q3 + factor * (q3 - q1))
+    flags[valid] = (a[valid] < low) | (a[valid] > high)
+    return flags, low, high
+
+
 @dataclass
 class AnalyticsData:
     """A privacy-filtered snapshot containing no join IDs or free-text metadata."""
@@ -162,6 +189,10 @@ class AnalyticsData:
     labels: dict
     kind: str
     reducer: str = "Exclude vector cells"
+    quality: dict = dataclass_field(default_factory=dict)
+    exclude_outliers: bool = False
+    exclude_missing: bool = False
+    iqr_factor: float = 1.5
 
     @classmethod
     def from_dataset(cls, dataset, policy, clean_numeric, clean_text, clean_age,
@@ -243,9 +274,62 @@ class AnalyticsData:
             idx = idx[np.isfinite(vals) & (vals >= lo) & (vals <= hi)]
         return np.sort(idx)
 
-    def statistics(self, indices):
-        return [[f] + [export_value(v) for v in summary(a[indices])]
-                for f, a in self.numeric.items()]
+    def source_values(self, name):
+        """Values before quality exclusion, still within the De-ID policy."""
+        record = self.quality.get(name)
+        return record["source"] if record is not None else self.numeric[name]
+
+    def quality_filtered(self, indices, *, exclude_outliers=False,
+                         exclude_missing=False, iqr_factor=1.5):
+        """Mask flagged measurements; never discard a whole multi-field record.
+
+        Thresholds are fitted once, independently for each parameter, on the
+        search/category/range cohort. Pairs subsequently require both values.
+        The original cached data and all source CSVs remain unchanged.
+        """
+        idx = np.asarray(indices, dtype=int)
+        tukey_flags([], iqr_factor)  # Validate even when there are no fields.
+        numeric, quality = {}, {}
+        for name in self.numeric:
+            source = self.source_values(name)
+            local_flags, low, high = tukey_flags(source[idx], iqr_factor)
+            flags = np.zeros(len(source), dtype=bool)
+            flags[idx] = local_flags
+            values = source
+            if exclude_outliers and flags.any():
+                values = source.copy()
+                values[flags] = np.nan
+            numeric[name] = values
+            quality[name] = {"source": source, "outliers": flags, "low": low, "high": high}
+        return replace(self, numeric=numeric, quality=quality,
+                       exclude_outliers=bool(exclude_outliers),
+                       exclude_missing=bool(exclude_missing), iqr_factor=float(iqr_factor))
+
+    def quality_table(self, indices, fields=None):
+        idx = np.asarray(indices, dtype=int)
+        rows = []
+        for name in fields if fields is not None else self.numeric:
+            source = self.source_values(name)[idx]
+            record = self.quality.get(name)
+            if record is None:
+                flags, low, high = tukey_flags(source, self.iqr_factor)
+            else:
+                flags, low, high = record["outliers"][idx], record["low"], record["high"]
+            before, after = int(np.isfinite(source).sum()), int(np.isfinite(self.numeric[name][idx]).sum())
+            rows.append([name, len(idx), len(idx)-before, before, int(flags.sum()),
+                         before-after, after, export_value(low), export_value(high)])
+        return rows
+
+    def statistics(self, indices, include_quality=False):
+        audit = {row[0]:row for row in self.quality_table(indices)} if include_quality else {}
+        rows = []
+        for name, a in self.numeric.items():
+            row = [name] + [export_value(v) for v in summary(a[indices])]
+            if include_quality:
+                q = audit[name]
+                row.extend([q[2], q[4], q[5], q[7], q[8]])
+            rows.append(row)
+        return rows
 
     def matrix(self, fields, indices, method):
         size = len(fields)
@@ -266,26 +350,37 @@ class PlotResult:
     headers: list
     rows: list
     notes: list
+    page: int = 0
+    page_count: int = 1
+    series_headers: list = dataclass_field(default_factory=list)
+    series_rows: list = dataclass_field(default_factory=list)
+    y_fields: list = dataclass_field(default_factory=list)
 
 
 class ChartBuilder:
     def __init__(self, data, indices, *, bins=30, max_points=15000, groups=12,
-                 log_x=False, log_y=False, method="Pearson", reference=None):
-        self.data = data
+                 log_x=False, log_y=False, method="Pearson", reference=None,
+                 exclude_outliers=False, exclude_missing=False, iqr_factor=1.5):
         self.indices = np.asarray(indices, dtype=int)
+        self.data = data.quality_filtered(self.indices, exclude_outliers=exclude_outliers,
+                       exclude_missing=exclude_missing, iqr_factor=iqr_factor)
+        self.used_fields = set()
         self.bins = max(5, min(200, int(bins)))
         self.max_points = max(50, min(200000, int(max_points)))
         self.groups = max(2, min(30, int(groups)))
         self.log_x, self.log_y = log_x, log_y
         self.method, self.reference = method, reference
         self.notes = [f"{len(indices):,} selected rows from {data.kind}; native row unit, not unique patients.",
-                      "Source units; no conversion. Missing/nonfinite values excluded per plot; zero is retained.",
+                      "Source units; no conversion. Missing/nonfinite values excluded per plot; zero is not a missing-value flag.",
                       "Descriptive statistics only; correlations do not establish validation or causality."]
+        self.notes.append(f"Exclude outliers: {'ON' if exclude_outliers else 'OFF'}; fences Q1/Q3 ± {self.data.iqr_factor:g} × IQR, fitted once per parameter on this cohort (at least 4 finite values).")
+        self.notes.append(f"Exclude missing categories / empty rows: {'ON' if exclude_missing else 'OFF'}. Numeric missing values never enter calculations. Quality plots show detections before exclusion.")
         self.headers, self.rows = [], []
 
     def values(self, field):
         if field not in self.data.numeric:
             raise ValueError("Choose a numeric field with available values.")
+        self.used_fields.add(field)
         return self.data.numeric[field][self.indices]
 
     def finite(self, field):
@@ -298,7 +393,7 @@ class ChartBuilder:
     def selected_fields(self, fields, limit=30):
         fields = list(dict.fromkeys(fields or self.data.fields))
         return [f for f in fields if f in self.data.numeric and
-                np.isfinite(self.values(f)).any()][:limit]
+                np.isfinite(self.data.numeric[f][self.indices]).any()][:limit]
 
     def points(self, x, y):
         if len(x) <= self.max_points:
@@ -350,6 +445,10 @@ class ChartBuilder:
     def scatter(self, ax, xfield, yfield, mode="scatter", group="", table=True):
         x, y = self.values(xfield), self.values(yfield)
         mask = np.isfinite(x) & np.isfinite(y)
+        if self.data.exclude_missing and mode == "scatter" and group in self.data.categorical:
+            present = np.asarray([bool(self.data.categorical[group][i]) for i in self.indices])
+            self.notes.append(f"Missing grouping values omitted: {int((mask & ~present).sum()):,} paired rows.")
+            mask &= present
         valid_idx = self.indices[mask]
         x, y = x[mask], y[mask]
         if not len(x):
@@ -411,6 +510,8 @@ class ChartBuilder:
         grouped = {}
         for i, val in zip(self.indices, vals):
             if math.isfinite(val):
+                if self.data.exclude_missing and not labels[i]:
+                    continue
                 key = labels[i] or "(missing)"
                 grouped.setdefault(key, []).append(val)
         # Keep distinct groups only; do not pool unlike categories as 'Other'.
@@ -436,7 +537,11 @@ class ChartBuilder:
                 else:
                     ax.scatter([pos], [arr[0]], color=COLORS[0], s=40)
         else:
-            obj = ax.boxplot(arrays, patch_artist=True, showfliers=True)
+            obj = ax.boxplot(arrays, patch_artist=True,
+                             showfliers=not self.data.exclude_outliers,
+                             whis=(0, 100) if self.data.exclude_outliers else 1.5)
+            if self.data.exclude_outliers:
+                self.notes.append("Filtered box plots: whiskers span retained values; no second round of automatic outlier removal.")
             for box in obj["boxes"]:
                 box.set_facecolor(COLORS[0]); box.set_alpha(.6)
         ax.set_xticks(range(1, len(names) + 1), names, rotation=40, ha="right", fontsize=8)
@@ -467,7 +572,7 @@ class ChartBuilder:
                 elif spec[0] == "counts":
                     self.counts(ax, d.cat(spec[1]))
                 else:
-                    self.missing(ax, list(d.numeric)[:100])
+                    self.missing(ax, list(d.numeric), display_limit=10)
             except ValueError as e:
                 self.empty(ax, str(e))
         self.headers, self.rows = SUMMARY_HEADERS, d.statistics(self.indices)
@@ -476,7 +581,10 @@ class ChartBuilder:
         if field not in self.data.categorical:
             raise ValueError("No categorical field available for this plot.")
         vals = self.data.categorical[field]
-        counts = Counter(vals[i] or "(missing)" for i in self.indices)
+        missing = sum(not vals[i] for i in self.indices)
+        counts = Counter(vals[i] or "(missing)" for i in self.indices
+                         if not self.data.exclude_missing or vals[i])
+        self.notes.append(f"{field}: {missing:,} missing category rows; {'excluded' if self.data.exclude_missing else 'shown as (missing)' }.")
         items = counts.most_common(self.groups)
         if not items:
             raise ValueError("No rows selected.")
@@ -490,21 +598,184 @@ class ChartBuilder:
         ax.set(xlabel="Rows", title=self.data.title(field))
         self.headers, self.rows = [field, "Rows"], [list(item) for item in items]
 
-    def missing(self, ax, fields):
+    def missing(self, ax, fields, display_limit=30):
         # Numeric availability includes vector-policy exclusions and invalid scalars.
         if not fields:
             raise ValueError("No allowed numeric fields available.")
-        counts = [(f, int(np.isfinite(self.values(f)).sum())) for f in fields]
+        self.used_fields.update(fields)
+        counts = [(f, int(np.isfinite(self.data.source_values(f)[self.indices]).sum())) for f in fields]
         counts.sort(key=lambda t: t[1])
-        visible = counts[:30]
+        visible = counts[:display_limit]
         denom = max(1, len(self.indices))
         rates = [100 * (len(self.indices) - n) / denom for _, n in visible]
         ax.barh(range(len(visible)), rates, color=COLORS[1])
         ax.set_yticks(range(len(visible)), [self.data.short(f) for f, _ in visible], fontsize=7)
         ax.invert_yaxis(); ax.set_xlim(0, 100)
-        ax.set(xlabel="Missing / invalid scalar (%)", title="Numeric completeness: up to 30 least-complete fields")
+        ax.set(xlabel="Missing / invalid scalar before quality filtering (%)", title=f"Numeric completeness: up to {display_limit} least-complete fields")
+        self.notes.append("Completeness counts original missing scalars; excluded outliers are recorded separately in the statistics audit.")
         self.headers = ["Field", "Valid scalars", "Missing / invalid", "Missing / invalid (%)"]
         self.rows = [[f, n, len(self.indices) - n, 100 * (len(self.indices) - n) / denom] for f, n in counts]
+
+    def xy_pair(self, xfield, yfield, group=""):
+        """One independent complete-pair selection for each Y, with quality counts."""
+        x, y = self.values(xfield), self.values(yfield)
+        raw_x = self.data.source_values(xfield)[self.indices]
+        raw_y = self.data.source_values(yfield)[self.indices]
+        mask = np.isfinite(x) & np.isfinite(y)
+        iq_removed = int((np.isfinite(raw_x) & np.isfinite(raw_y)).sum() - mask.sum())
+        group_removed = 0
+        if self.data.exclude_missing and group in self.data.categorical:
+            present = np.asarray([bool(self.data.categorical[group][i]) for i in self.indices])
+            group_removed = int((mask & ~present).sum())
+            mask &= present
+        positions = np.flatnonzero(mask)
+        x, y = x[mask], y[mask]
+        coef, count = correlation(x, y, self.method)
+        slope = intercept = math.nan
+        if count >= 3 and np.ptp(x) > 0:
+            design = np.column_stack((x-np.mean(x),np.ones(len(x))))
+            slope, center = np.linalg.lstsq(design,y,rcond=None)[0]
+            intercept = center-slope*np.mean(x)
+        return {"x":x, "y":y, "positions":positions, "n":count, "r":coef,
+                "slope":slope, "intercept":intercept,
+                "summary":[xfield,yfield,count,self.method,coef,slope,intercept,
+                           int((~np.isfinite(raw_x)).sum()),int((~np.isfinite(raw_y)).sum()),
+                           iq_removed,group_removed]}
+
+    def available_xy_pairs(self, xfield, group="", fields=None):
+        if xfield not in self.data.numeric:
+            return []
+        return [(f,self.xy_pair(xfield,f,group)["n"])
+                for f in (fields if fields is not None else self.data.fields)
+                if f != xfield and f in self.data.numeric]
+
+    def _xy_draw_series(self, ax, xfield, yfield, info, style, group="",
+                        color=None, overlay=False):
+        x,y = info["x"],info["y"]
+        color = color or COLORS[0]
+        self.scales(ax,x,y)
+        name = f'{self.data.short(yfield,36)} (n={info["n"]:,})'
+        if style in {"Hexbin density","2D histogram"}:
+            if style == "Hexbin density":
+                artist=ax.hexbin(x,y,gridsize=self.bins,mincnt=1,cmap="viridis",
+                         xscale="log" if self.log_x else "linear",yscale="log" if self.log_y else "linear")
+            else:
+                artist=ax.hist2d(x,y,bins=self.bins,cmap="viridis",cmin=1)[3]
+            ax.figure.colorbar(artist,ax=ax,label="Paired rows")
+        else:
+            pick=np.arange(len(x))
+            if len(x)>self.max_points:
+                pick=np.sort(np.random.default_rng(42).choice(len(x),self.max_points,replace=False))
+                self.notes.append(f"{yfield}: showing {len(pick):,}/{len(x):,} paired points; summaries use all pairs.")
+            if not overlay and group in self.data.categorical:
+                labels=[self.data.categorical[group][self.indices[i]] or "(missing)" for i in info["positions"]]
+                keep=[k for k,_ in Counter(labels).most_common(self.groups)]
+                groups=np.asarray([v if v in keep else "(other groups)" for v in labels])
+                names=list(dict.fromkeys(groups))
+            else:
+                groups=np.full(len(x),name);names=[name]
+            for j,key in enumerate(names):
+                sub=pick[groups[pick]==key]
+                xx,yy=x[sub],y[sub]
+                tint=COLORS[j%len(COLORS)] if not overlay and group in self.data.categorical else color
+                if style == "Lines (sorted X)":
+                    order=np.argsort(xx,kind="mergesort")
+                    ax.plot(xx[order],yy[order],".-",markersize=3,linewidth=.9,color=tint,label=key)
+                else:
+                    ax.scatter(xx,yy,s=14,alpha=.5,color=tint,edgecolors="none",label=key)
+            if not overlay and group in self.data.categorical:
+                ax.legend(fontsize=7)
+            if style == "Scatter + regression" and math.isfinite(info["slope"]):
+                xx=np.asarray([min(x),max(x)])
+                yy=info["slope"]*xx+info["intercept"]
+                if not self.log_y or np.all(yy>0):
+                    ax.plot(xx,yy,color=color if overlay else COLORS[1],linewidth=1.5)
+        if self.reference is not None:
+            if self.log_y and self.reference<=0:
+                raise ValueError("Reference must be positive on a logarithmic Y axis.")
+            ax.axhline(self.reference,color="#b33e49",linestyle=":")
+
+    def build_xy(self, xfield, yfields, *, style="Scatter + regression",
+                 layout="Separate panels", group="", page=0, per_page=6):
+        """Any X and any number of Ys; paginate figures without truncating exports."""
+        if not len(self.indices):
+            raise ValueError("No rows match the active filters.")
+        if xfield not in self.data.numeric:
+            raise ValueError("Choose a numeric X field.")
+        ys=list(dict.fromkeys(f for f in yfields if f in self.data.numeric and f!=xfield))
+        if not ys:
+            raise ValueError("Select at least one numeric Y field different from X.")
+        if style not in XY_STYLES or layout not in XY_LAYOUTS:
+            raise ValueError("Choose a valid X–Y plot style and layout.")
+        if layout == XY_LAYOUTS[1] and style in {"Hexbin density","2D histogram"}:
+            raise ValueError("Density plots need Separate panels so each color scale remains distinct.")
+        per_page=int(per_page)
+        if not 1<=per_page<=12:
+            raise ValueError("Choose 1–12 Y plots per page.")
+        pages=max(1,math.ceil(len(ys)/per_page))
+        page=max(0,min(pages-1,int(page)))
+        start=page*per_page;visible=ys[start:start+per_page]
+        pairs={f:self.xy_pair(xfield,f,group) for f in ys}
+        rows=[[f,int(pos)+1,a,b] for f in ys for pos,a,b in
+              zip(pairs[f]["positions"],pairs[f]["x"],pairs[f]["y"])]
+        count=len(visible)
+        columns=1 if count<=2 else 2 if count<=6 else 3
+        nrows=math.ceil(count/columns)
+        overlay=layout==XY_LAYOUTS[1]
+        fig=Figure(figsize=(11,7 if overlay else max(6,3.2*nrows)),dpi=100,
+                   layout="constrained",facecolor="white")
+        fig.suptitle(f"X–Y explorer · {self.data.short(xfield,60)}\n"
+                     f"Y fields {start+1}–{start+count} of {len(ys)} · page {page+1}/{pages}",
+                     fontsize=13,fontweight="bold",color="#1c455a")
+        axes=[fig.subplots()] if overlay else list(fig.subplots(nrows,columns,squeeze=False).flat)
+        for ax in axes:self.axis(ax)
+        if overlay:
+            ax=axes[0]
+            valid=0
+            for j,f in enumerate(visible):
+                if pairs[f]["n"]:
+                    self._xy_draw_series(ax,xfield,f,pairs[f],style,group,COLORS[j%len(COLORS)],True)
+                    valid+=1
+                else:self.notes.append(f"{f}: no complete pairs after filtering; no curve drawn.")
+            if valid:ax.legend(fontsize=8,loc="best")
+            else:self.empty(ax,"No complete X–Y pairs remain for the selected fields.")
+            ax.set(xlabel=self.data.title(xfield),ylabel="Source values (shared axis; use compatible units)")
+            self.notes.append("Overlay colors identify Y fields. Choose compatible Y units or Separate panels. Category colors are used only in Separate panels.")
+        else:
+            for ax,f in zip(axes,visible):
+                info=pairs[f]
+                if info["n"]:
+                    self._xy_draw_series(ax,xfield,f,info,style,group)
+                    coef=f'{info["r"]:.3f}' if math.isfinite(info["r"]) else "undefined"
+                    ax.set(xlabel=self.data.title(xfield),ylabel=self.data.title(f),
+                           title=f'{self.data.short(f,42)}\nn={info["n"]:,} | {self.method} r={coef}')
+                else:self.empty(ax,self.data.short(f,50)+"\nNo complete X–Y pairs after filtering.")
+            for ax in axes[len(visible):]:ax.set_axis_off()
+        self.notes.append(f"Selected {len(ys)} independent X–Y pairs; plotting {count} on this page. Plot-data export and pair summaries include ALL selected Y fields, across all pages.")
+        self.notes.append("Each Y uses its own complete X–Y pairs; missing values in another Y do not remove its observations. Pair summaries list N, correlation and original-unit OLS coefficients.")
+        if style == "Lines (sorted X)":
+            self.notes.append("Lines connect observations sorted by X (within category where used); no chronological order or interpolation is assumed.")
+        self._quality_notes()
+        self._figure_footer(fig)
+        return PlotResult(fig,["Y field","Selected row position",xfield,"Y value (source units)"],
+                 [[export_value(v) for v in row] for row in rows],list(dict.fromkeys(self.notes)),
+                 page,pages,XY_SUMMARY_HEADERS,
+                 [[export_value(v) for v in pairs[f]["summary"]] for f in ys],ys)
+
+    def _figure_footer(self, fig):
+        outlier_status="excluded" if self.data.exclude_outliers else "included"
+        missing_status="hidden" if self.data.exclude_missing else "shown"
+        fig.supxlabel(f"{self.data.kind} | {len(self.indices):,} input rows | Outliers {outlier_status}; missing categories {missing_status}",
+                      fontsize=8,color="#617583")
+
+    def _quality_notes(self):
+        if self.used_fields:
+            audit=self.data.quality_table(self.indices,sorted(self.used_fields))
+            if len(audit)<=2:
+                for f,total,missing,before,flagged,excluded,used,low,high in audit:
+                    self.notes.append(f"{f}: input={total:,}; missing/invalid={missing:,}; outliers detected={flagged:,}; excluded={excluded:,}; numeric N used={used:,}.")
+            else:
+                self.notes.append(f"Across {len(audit)} numeric fields: {sum(q[2] for q in audit):,} missing/invalid cells; {sum(q[4] for q in audit):,} outlier cells detected; {sum(q[5] for q in audit):,} outlier cells excluded. Per-field N and fences are in Statistics.")
 
     def build(self, kind, x="", y="", group="", category_y="", fields=None,
               same_units=False):
@@ -518,6 +789,9 @@ class ChartBuilder:
         if kind in {"Missingness by field", "Missing-data heatmap"}:
             # Completeness must include all-missing columns as well as usable ones.
             multi = [f for f in (fields or list(self.data.numeric)) if f in self.data.numeric][:30]
+        if kind == "Outlier overview":
+            multi = [f for f in (fields or list(self.data.numeric)) if f in self.data.numeric and
+                     np.isfinite(self.data.source_values(f)[self.indices]).any()][:30]
         if kind.endswith("dashboard") or kind == "Dose & patient size":
             self.dashboard(fig, kind)
         elif kind == "Pair plot":
@@ -528,8 +802,8 @@ class ChartBuilder:
             ax = fig.subplots()
             self.axis(ax)
             self.single(ax, kind, x, y, group, category_y, multi, same_units)
-        fig.supxlabel(f"{self.data.kind} | {len(self.indices):,} selected rows | Source units; descriptive analysis",
-                      fontsize=8, color="#617583")
+        self._figure_footer(fig)
+        self._quality_notes()
         return PlotResult(fig, self.headers,
                           [[export_value(v) for v in row] for row in self.rows],
                           list(dict.fromkeys(self.notes)))
@@ -553,14 +827,20 @@ class ChartBuilder:
             self.boxes(ax, arrays, [d.short(f) for f in fields], kind == "Violin plot")
             ax.set_ylabel("Source values (select fields with comparable units)")
             self.headers, self.rows = SUMMARY_HEADERS, [[f] + summary(a) for f, a in zip(fields, arrays)]
-            self.notes.append("Box whiskers: 1.5 x IQR; violin shapes require >=2 nonconstant observations. Do not compare unlike units on one axis.")
+            self.notes.append("Unfiltered box whiskers: 1.5 x IQR; violin shapes require >=2 nonconstant observations. Compare fields with compatible units.")
         elif kind in {"Scatter + regression", "Hexbin density", "2D histogram"}:
             mode = {"Scatter + regression": "scatter", "Hexbin density": "hexbin", "2D histogram": "hist2d"}[kind]
             self.scatter(ax, x, y, mode, group)
         elif kind == "Row trend":
             vals = self.values(x)
             axis = np.arange(1, len(vals) + 1)
-            # Preserve missing values as gaps, preserve every observation.
+            if d.exclude_missing:
+                keep = np.isfinite(vals)
+                axis, vals = axis[keep], vals[keep]
+                self.notes.append(f"Empty row positions omitted: {int((~keep).sum()):,}; original row positions retained on X.")
+            elif d.exclude_outliers:
+                # Masked outliers remain gaps, never enter numeric statistics.
+                self.notes.append("Excluded outliers appear as gaps in row order, not as measured zero values.")
             ax.plot(axis, vals, color=COLORS[0], linewidth=.8, marker=".", markersize=2)
             ax.set(xlabel="Selected row order (not time)", ylabel=d.title(x))
             self.headers, self.rows = ["Selected row position", x], list(map(list, zip(axis, vals)))
@@ -599,10 +879,11 @@ class ChartBuilder:
                 raise ValueError("Select available numeric fields.")
             stats = [summary(self.values(f)) for f in fields]
             if kind == "Outlier overview":
-                rates = [100 * s[-1] / max(1, s[1]) for s in stats]
+                audit = d.quality_table(self.indices, fields)
+                rates = [100 * row[4] / max(1, row[3]) for row in audit]
                 ax.barh(range(len(fields)), rates, color=COLORS[1])
-                ax.set(xlabel="Values outside Q1 - 1.5 IQR or Q3 + 1.5 IQR (%)")
-                self.notes.append("Tukey outliers are distribution flags, not automatically errors or clinical alerts; no values are removed.")
+                ax.set(xlabel=f"Detected before exclusion: Q1/Q3 ± {d.iqr_factor:g} × IQR (%)")
+                self.notes.append("Outlier overview shows original detections, including values excluded from measurement plots. A statistical flag is not an error diagnosis.")
             else:
                 medians = np.asarray([s[9] for s in stats])
                 q1, q3 = np.asarray([s[8] for s in stats]), np.asarray([s[10] for s in stats])
@@ -611,10 +892,17 @@ class ChartBuilder:
                 ax.set_xlabel("Median and IQR (choose comparable source units)")
             ax.set_yticks(range(len(fields)), [d.short(f) for f in fields], fontsize=8)
             ax.invert_yaxis()
-            self.headers, self.rows = SUMMARY_HEADERS, [[f] + s for f, s in zip(fields, stats)]
+            self.headers, self.rows = (QUALITY_HEADERS, audit) if kind == "Outlier overview" else (SUMMARY_HEADERS, [[f] + s for f, s in zip(fields, stats)])
         elif kind == "Organ-dose heatmap":
             organs = self.organs(fields)
             matrix = np.column_stack([self.values(f) for f in organs])
+            positions = np.arange(len(matrix))
+            if d.exclude_missing:
+                keep = np.isfinite(matrix).any(axis=1)
+                self.notes.append(f"Rows with no available selected organ doses hidden: {int((~keep).sum()):,}.")
+                positions, matrix = positions[keep], matrix[keep]
+            if not len(matrix):
+                raise ValueError("No available selected organ-dose measurements after quality filtering.")
             # Evenly spaced rows for visual review; raw IDs are never labels.
             pick = np.unique(np.linspace(0, len(matrix)-1, min(200, len(matrix))).astype(int))
             artist = ax.imshow(np.ma.masked_invalid(matrix[pick]), aspect="auto", cmap="viridis", interpolation="nearest")
@@ -622,8 +910,8 @@ class ChartBuilder:
             ax.set_xticks(range(len(organs)), [d.short(f) for f in organs], rotation=65, ha="right", fontsize=8)
             ax.set_ylabel("Selected row position (up to 200 evenly spaced rows)")
             ticks = np.unique(np.linspace(0, len(pick)-1, min(6, len(pick))).astype(int))
-            ax.set_yticks(ticks, [str(pick[t]+1) for t in ticks])
-            self.headers, self.rows = ["Selected row position"] + organs, [[i+1] + list(matrix[i]) for i in pick]
+            ax.set_yticks(ticks, [str(positions[pick[t]]+1) for t in ticks])
+            self.headers, self.rows = ["Selected row position"] + organs, [[positions[i]+1] + list(matrix[i]) for i in pick]
             self.notes.append("Equivalent/effective-dose fields excluded from organ comparisons. Organ quantities/units must match; no tissue weighting is applied.")
         elif kind == "Vector profiles":
             self.profiles(ax, x)
@@ -633,6 +921,7 @@ class ChartBuilder:
     def heatmap(self, ax, fields):
         if len(fields) < 2:
             raise ValueError("Select at least two numeric fields for correlation.")
+        self.used_fields.update(fields)
         matrix, counts = self.data.matrix(fields, self.indices, self.method)
         artist = ax.imshow(np.ma.masked_invalid(matrix), vmin=-1, vmax=1, cmap="RdBu_r")
         ax.grid(False)
@@ -654,23 +943,37 @@ class ChartBuilder:
     def missing_map(self, ax, fields):
         if not fields:
             raise ValueError("No numeric fields to assess.")
-        matrix = np.column_stack([np.isfinite(self.values(f)) for f in fields])
+        self.used_fields.update(fields)
+        matrix = np.column_stack([np.isfinite(self.data.source_values(f)[self.indices]) for f in fields])
+        # This is a quality diagnostic: show the original gaps, not masked outliers.
+        positions = np.arange(len(matrix))
+        if self.data.exclude_missing:
+            keep = matrix.any(axis=1)
+            self.notes.append(f"Diagnostic rows missing all selected fields hidden: {int((~keep).sum()):,}.")
+            positions, matrix = positions[keep], matrix[keep]
+        if not len(matrix):
+            raise ValueError("All selected fields are missing; turn off Exclude missing to inspect those rows.")
         pick = np.unique(np.linspace(0, len(matrix)-1, min(500, len(matrix))).astype(int))
         artist = ax.imshow(matrix[pick], aspect="auto", interpolation="nearest", cmap="Blues", vmin=0, vmax=1)
         cb = ax.figure.colorbar(artist, ax=ax, ticks=[0, 1]); cb.ax.set_yticklabels(["Missing / invalid", "Present"])
         ax.grid(False)
         ax.set_xticks(range(len(fields)), [self.data.short(f, 28) for f in fields], rotation=65, ha="right", fontsize=7)
         ticks = np.unique(np.linspace(0, len(pick)-1, min(6, len(pick))).astype(int))
-        ax.set_yticks(ticks, [str(pick[t]+1) for t in ticks])
+        ax.set_yticks(ticks, [str(positions[pick[t]]+1) for t in ticks])
         ax.set_ylabel("Selected row position (up to 500 evenly spaced rows)")
-        self.headers, self.rows = ["Field", "Valid scalars", "Missing / invalid"], [[f, int(matrix[:, j].sum()), len(matrix)-int(matrix[:, j].sum())] for j, f in enumerate(fields)]
+        self.headers, self.rows = ["Field", "Valid scalars before quality filtering", "Missing / invalid before"], [[f, int(np.isfinite(self.data.source_values(f)[self.indices]).sum()), int((~np.isfinite(self.data.source_values(f)[self.indices])).sum())] for f in fields]
 
     def cross_tab(self, ax, first, second):
         d = self.data
         if first not in d.categorical or second not in d.categorical or first == second:
             raise ValueError("Choose two different categorical fields.")
-        a = [d.categorical[first][i] or "(missing)" for i in self.indices]
-        b = [d.categorical[second][i] or "(missing)" for i in self.indices]
+        kept = [i for i in self.indices if not d.exclude_missing or
+                (d.categorical[first][i] and d.categorical[second][i])]
+        self.notes.append(f"Missing-category pairs omitted: {len(self.indices)-len(kept):,}.")
+        if not kept:
+            raise ValueError("No non-missing category pairs in this selection.")
+        a = [d.categorical[first][i] or "(missing)" for i in kept]
+        b = [d.categorical[second][i] or "(missing)" for i in kept]
         aa, bb = [k for k, _ in Counter(a).most_common(self.groups)], [k for k, _ in Counter(b).most_common(self.groups)]
         counts = Counter(zip(a, b))
         matrix = np.asarray([[counts[(x, y)] for y in bb] for x in aa])
@@ -748,18 +1051,29 @@ class ChartBuilder:
         lengths = Counter(len(a) for _, a in pairs)
         chosen_len = lengths.most_common(1)[0][0]
         chosen = [(i,a) for i,a in pairs if len(a) == chosen_len]
-        for _, vector in chosen[:50]:
-            ax.plot(np.arange(1, chosen_len+1), vector, color=COLORS[0], alpha=.16, linewidth=.6)
         matrix = np.asarray([a for _,a in chosen])
-        q1, med, q3 = np.percentile(matrix,[25,50,75],axis=0)
+        detected = np.zeros(matrix.shape, dtype=bool)
+        if len(matrix) >= 4:
+            lowq, highq = np.percentile(matrix, [25,75], axis=0)
+            spread = highq-lowq
+            detected = (matrix < lowq-self.data.iqr_factor*spread) | (matrix > highq+self.data.iqr_factor*spread)
+        if self.data.exclude_outliers:
+            matrix = matrix.copy()
+            matrix[detected] = np.nan
+        # Draw only the retained measurements, including on individual curves.
+        for vector in matrix[:50]:
+            ax.plot(np.arange(1,chosen_len+1),vector,color=COLORS[0],alpha=.16,linewidth=.6)
+        q1, med, q3 = np.nanpercentile(matrix,[25,50,75],axis=0)
+        valid_counts = np.isfinite(matrix).sum(axis=0)
         axis = np.arange(1, chosen_len+1)
         ax.fill_between(axis,q1,q3,color=COLORS[1],alpha=.3,label="IQR")
         ax.plot(axis,med,color=COLORS[1],linewidth=2,label="Median")
         ax.legend(fontsize=8)
         ax.set(xlabel="Element index (no spatial/frequency axis assumed)",ylabel=self.data.title(field),
                title=f"Modal vector length={chosen_len}; {len(chosen)} profiles")
-        self.headers, self.rows = ["Element index", "N profiles", "Q1", "Median", "Q3"], [[i,len(chosen),a,b,c] for i,a,b,c in zip(axis,q1,med,q3)]
+        self.headers, self.rows = ["Element index", "N profiles", "Q1", "Median", "Q3"], [[i,int(n),a,b,c] for i,n,a,b,c in zip(axis,valid_counts,q1,med,q3)]
         self.notes.append(f"Profiles: {len(chosen)} of {len(pairs)} valid vectors at modal length {chosen_len}; other lengths excluded. Up to 50 individual curves; summary uses all matching profiles. Element alignment must be verified.")
+        self.notes.append(f"Vector outliers: {int(detected.sum()):,} elements detected at matching element positions; {int(detected.sum()) if self.data.exclude_outliers else 0:,} excluded from curves and quantiles. Per-element N is exported.")
 
     def agreement(self, ax, xfield, yfield, same_units):
         if not same_units:
